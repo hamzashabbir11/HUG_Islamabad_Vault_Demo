@@ -1,0 +1,118 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: HUG Islamabad demo - Lambda logs in to Vault (single node on EC2) with its IAM role.
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Your default VPC
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A default-VPC subnet (used by both Vault and the Lambda)
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # --- Security groups: Vault accepts 8200 from the Lambda SG only. No port 22 anywhere.
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: vault-demo Lambda
+      VpcId: !Ref VpcId
+
+  VaultSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: vault-demo Vault - 8200 from the Lambda only, no SSH
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8200
+          ToPort: 8200
+          SourceSecurityGroupId: !Ref LambdaSecurityGroup
+
+  # --- The Lambda's identity in Vault. Fixed name so Vault can bind to a readable ARN.
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: vault-demo-lambda
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+
+  # --- Vault's instance role: SSM Session Manager + iam:GetRole (AWS auth resolves the bound role).
+  VaultRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: vault-aws-auth
+          PolicyDocument:
+            Statement:
+              - Effect: Allow
+                Action: iam:GetRole
+                Resource: !GetAtt LambdaRole.Arn
+
+  VaultInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref VaultRole]
+
+  # --- Vault EC2. No key pair: admin access is SSM only. Install is done live with vault-setup.sh.
+  VaultInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref VaultInstanceProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref VaultSecurityGroup]
+      Tags: [{ Key: Name, Value: vault-demo }]
+
+  # --- hvac lives in a layer, so the function package is just app.py.
+  DepsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: vault-demo-deps
+      ContentUri: layer/
+      CompatibleRuntimes: [python3.12]
+    Metadata:
+      BuildMethod: python3.12
+
+  # --- Lambda. Its environment holds nothing secret: just Vault's address and the Vault role name.
+  DemoFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: vault-demo
+      CodeUri: lambda/
+      Handler: app.handler
+      Runtime: python3.12
+      Layers: [!Ref DepsLayer]
+      Timeout: 20
+      Role: !GetAtt LambdaRole.Arn
+      VpcConfig:
+        SubnetIds: [!Ref SubnetId]
+        SecurityGroupIds: [!Ref LambdaSecurityGroup]
+      Environment:
+        Variables:
+          VAULT_ADDR: !Sub "http://${VaultInstance.PrivateIp}:8200"
+          VAULT_ROLE: demo-lambda
+
+Outputs:
+  VaultInstanceId:
+    Value: !Ref VaultInstance
+  VaultAddr:
+    Value: !Sub "http://${VaultInstance.PrivateIp}:8200"
+  LambdaRoleArn:
+    Value: !GetAtt LambdaRole.Arn

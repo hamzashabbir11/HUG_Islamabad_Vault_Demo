@@ -1,0 +1,6 @@
+.aws-sam/
+.DS_Store
+__pycache__/
+out.json
+vault-init.json
+.env
